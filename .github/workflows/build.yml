@@ -17,36 +17,29 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
-      - name: Tao du an Android
+
+      - name: Create Gradle files
         run: |
-          mkdir -p src/main/java/com/phimweb
-          cat > settings.gradle.kts <<'EOF'
+          cat > settings.gradle.kts << 'EOF'
           pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
           }
           dependencyResolutionManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
+              repositories { google(); mavenCentral() }
           }
-          rootProject.name = "phimweb"
+          rootProject.name = "dichphude"
           EOF
-          cat > build.gradle.kts <<'EOF'
+
+          cat > build.gradle.kts << 'EOF'
           plugins {
               id("com.android.application") version "8.5.2"
               id("org.jetbrains.kotlin.android") version "1.9.24"
           }
-
           android {
-              namespace = "com.phimweb"
+              namespace = "com.dichpd"
               compileSdk = 34
               defaultConfig {
-                  applicationId = "com.phimweb.app"
+                  applicationId = "com.dichpd.app"
                   minSdk = 26
                   targetSdk = 34
                   versionCode = 1
@@ -56,11 +49,8 @@ jobs:
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
+              kotlinOptions { jvmTarget = "17" }
           }
-
           dependencies {
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("com.google.mlkit:text-recognition:16.0.1")
@@ -68,81 +58,257 @@ jobs:
               implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
               implementation("com.google.mlkit:text-recognition-korean:16.0.1")
               implementation("com.google.mlkit:translate:17.0.3")
-              implementation("com.google.mlkit:language-id:17.0.6")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47@aar")
           }
           EOF
-          cat > gradle.properties <<'EOF'
+
+          cat > gradle.properties << 'EOF'
           android.useAndroidX=true
           org.gradle.jvmargs=-Xmx3g
           kotlin.code.style=official
           EOF
-          cat > src/main/AndroidManifest.xml <<'EOF'
+
+      - name: Create Manifest
+        run: |
+          mkdir -p src/main/java/com/dichpd
+          cat > src/main/AndroidManifest.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
-                  android:label="Phim Web"
-                  android:usesCleartextTraffic="true"
+                  android:label="Dịch Phụ Đề"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true"
-                      android:screenOrientation="fullSensor"
-                      android:windowSoftInputMode="adjustResize"
-                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+                  <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
               </application>
           </manifest>
           EOF
-          cat > src/main/java/com/phimweb/MainActivity.kt <<'EOF'
-          package com.phimweb
 
+      - name: Create icon
+        run: |
+          mkdir -p src/main/res/drawable
+          sed -i 's/android:label="Dịch Phụ Đề"/android:label="Dịch Phụ Đề" android:icon="@drawable\/ic"/' src/main/AndroidManifest.xml
+          cat > src/main/res/drawable/ic.xml << 'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#FFFFFF" android:pathData="M24,2a22,22 0,1 0,0.1 0z"/>
+              <path android:strokeColor="#12A150" android:strokeWidth="3" android:pathData="M13,13h22v22h-22z M18,31L24,17L30,31 M20,27h8"/>
+          </vector>
+          EOF
+
+      - name: Create MainActivity
+        run: |
+          cat > src/main/java/com/dichpd/MainActivity.kt << 'EOF'
+          package com.dichpd
+
+          import android.Manifest
           import android.app.Activity
-          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.*
+          import com.google.mlkit.common.model.RemoteModelManager
+          import com.google.mlkit.nl.translate.*
+
+          class MainActivity : Activity() {
+              private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
+              private lateinit var root: LinearLayout
+              private lateinit var s1: TextView
+              private lateinit var s2: TextView
+              private lateinit var s3: TextView
+              private lateinit var s4: TextView
+
+              private fun text(s: String, size: Float = 15f) = TextView(this).apply {
+                  text = s; textSize = size; setPadding(0, 16, 0, 8); root.addView(this)
+              }
+              private fun button(s: String, run: () -> Unit) = Button(this).apply {
+                  text = s; isAllCaps = false; setOnClickListener { run() }; root.addView(this)
+              }
+              private fun spinner(label: String, key: String, def: String, names: Array<String>, codes: Array<String>) {
+                  text(label)
+                  val s = Spinner(this)
+                  s.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
+                  s.setSelection(codes.indexOf(prefs.getString(key, def)).coerceAtLeast(0))
+                  s.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(a: AdapterView<*>?, v: View?, i: Int, id: Long) {
+                          prefs.edit().putString(key, codes[i]).apply(); refresh()
+                      }
+                      override fun onNothingSelected(a: AdapterView<*>?) {}
+                  }
+                  root.addView(s)
+              }
+              private fun chips(label: String, key: String, def: Int, names: List<String>) {
+                  text(label)
+                  val row = LinearLayout(this)
+                  val all = mutableListOf<Button>()
+                  fun paint() = all.forEachIndexed { i, b ->
+                      val on = i == prefs.getInt(key, def)
+                      b.setBackgroundColor(Color.parseColor(if (on) "#0A66FF" else "#E8EEF8"))
+                      b.setTextColor(if (on) Color.WHITE else Color.BLACK)
+                  }
+                  names.forEachIndexed { i, n ->
+                      val b = Button(this)
+                      b.text = n; b.isAllCaps = false
+                      b.setOnClickListener { prefs.edit().putInt(key, i).apply(); paint() }
+                      all.add(b)
+                      row.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = 8 })
+                  }
+                  paint()
+                  root.addView(row)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 80, 40, 80) }
+                  text("Dịch phụ đề trực tiếp", 26f)
+                  text("Đọc phụ đề trên màn hình rồi hiện bản dịch đè lên app phim. Ảnh màn hình chỉ được xử lý trên máy này.")
+                  text("Ngôn ngữ", 20f)
+                  spinner("Phụ đề gốc", "src", "en",
+                      arrayOf("Tiếng Anh", "Tiếng Trung", "Tiếng Nhật", "Tiếng Hàn"), arrayOf("en", "zh", "ja", "ko"))
+                  s3 = TextView(this)
+                  s4 = TextView(this)
+                  spinner("Dịch sang", "dst", "vi",
+                      arrayOf("Tiếng Việt", "Tiếng Anh", "Tiếng Trung", "Tiếng Nhật", "Tiếng Hàn"), arrayOf("vi", "en", "zh", "ja", "ko"))
+
+                  text("Bước 1 · Cho hiện trên ứng dụng khác", 19f)
+                  button("Mở cài đặt quyền") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  s1 = text("")
+                  text("Bước 2 · Cho phép thông báo", 19f)
+                  button("Cho phép") {
+                      if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+                  }
+                  s2 = text("")
+                  text("Bước 3 · Tải gói dịch", 19f)
+                  button("Tải gói (cần mạng)") { download() }
+                  root.addView(s3)
+                  text("Chất lượng dịch: miễn phí trên máy (không cần mạng sau khi tải gói)")
+
+                  text("Hiển thị phụ đề", 20f)
+                  chips("Font chữ", "font", 0, listOf("Mặc định", "Không chân", "Có chân", "Đậm"))
+                  chips("Màu chữ", "color", 1, listOf("Trắng", "Vàng", "Xanh nhạt"))
+                  chips("Viền chữ đen", "outline", 0, listOf("Bật", "Tắt"))
+                  chips("Nền sau chữ", "bg", 1, listOf("Bật", "Tắt"))
+                  chips("Song ngữ", "dual", 1, listOf("Bật", "Tắt"))
+                  chips("Nguồn dịch (giọng nói cần Android 10+)", "mode", 0, listOf("Chữ trên màn hình", "Giọng nói"))
+
+                  text("Bước 4 · Bật dịch", 19f)
+                  text("Chọn ghi toàn bộ màn hình. Chạm nút tròn để tạm dừng, chỉnh khung đọc, dời phụ đề hoặc tắt. Đổi cài đặt thì tắt rồi bật lại.")
+                  button("Bật dịch") { begin() }
+                  root.addView(s4)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onResume() { super.onResume(); refresh() }
+
+              private fun refresh() {
+                  if (!::s2.isInitialized) return
+                  s1.text = if (Settings.canDrawOverlays(this)) "✓ Đã cho phép" else "Chưa cho phép"
+                  s2.text = if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                      == PackageManager.PERMISSION_GRANTED) "✓ Đã cho phép" else "Chưa cho phép"
+                  s4.text = if (CaptureService.running) "Đang bật" else "Chưa bật"
+                  val need = listOf(prefs.getString("src", "en")!!, prefs.getString("dst", "vi")!!).filter { it != "en" }
+                  RemoteModelManager.getInstance().getDownloadedModels(TranslateRemoteModel::class.java)
+                      .addOnSuccessListener { models ->
+                          val have = models.map { it.language }
+                          s3.text = if (have.containsAll(need)) "✓ Đã có gói dịch" else "Chưa có gói dịch"
+                      }
+              }
+
+              override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) = refresh()
+
+              private fun download() {
+                  val src = prefs.getString("src", "en")!!
+                  val dst = prefs.getString("dst", "vi")!!
+                  if (src == dst) { s3.text = "Hãy chọn hai ngôn ngữ khác nhau"; return }
+                  s3.text = "Đang tải..."
+                  val t = Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(dst).build())
+                  t.downloadModelIfNeeded()
+                      .addOnSuccessListener { s3.text = "✓ Đã có gói dịch" }
+                      .addOnFailureListener { s3.text = "Lỗi: ${it.message}" }
+                      .addOnCompleteListener { t.close() }
+              }
+
+              private fun begin() {
+                  if (!Settings.canDrawOverlays(this) || prefs.getString("src", "en") == prefs.getString("dst", "vi")) {
+                      Toast.makeText(this, "Kiểm tra quyền ở bước 1 và chọn hai ngôn ngữ khác nhau", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (prefs.getInt("mode", 0) == 1) {
+                      if (Build.VERSION.SDK_INT < 29) {
+                          Toast.makeText(this, "Máy cần Android 10 trở lên", Toast.LENGTH_LONG).show()
+                          return
+                      }
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 3)
+                          Toast.makeText(this, "Cho phép ghi âm rồi bấm Bật dịch lại", Toast.LENGTH_LONG).show()
+                          return
+                      }
+                  }
+                  startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 1)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  if (requestCode != 1 || resultCode != RESULT_OK || data == null) return
+                  startForegroundService(Intent(this, CaptureService::class.java).putExtra("code", resultCode).putExtra("data", data))
+                  moveTaskToBack(true)
+              }
+          }
+          EOF
+
+      - name: Create CaptureService
+        run: |
+          cat > src/main/java/com/dichpd/CaptureService.kt << 'EOF'
+          package com.dichpd
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
           import android.content.res.Configuration
           import android.graphics.Bitmap
           import android.graphics.Color
-          import android.graphics.Rect
-          import android.os.Build
-          import android.os.Bundle
-          import android.os.Handler
-          import android.os.Looper
-          import android.text.InputType
-          import android.view.Gravity
-          import android.view.MotionEvent
-          import android.view.PixelCopy
-          import android.view.View
-          import android.view.ViewGroup
-          import android.view.WindowManager
-          import android.webkit.CookieManager
-          import android.webkit.WebChromeClient
-          import android.webkit.WebResourceRequest
-          import android.webkit.WebView
-          import android.webkit.WebViewClient
-          import android.widget.ArrayAdapter
-          import android.widget.BaseAdapter
+          import android.graphics.PixelFormat
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.text.SpannableString
+          import android.text.style.RelativeSizeSpan
           import android.widget.Button
-          import android.widget.EditText
-          import android.widget.FrameLayout
+          import android.widget.ImageView
           import android.widget.LinearLayout
-          import android.widget.ListView
-          import android.widget.ScrollView
-          import android.widget.SeekBar
-          import android.widget.Spinner
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.DisplayMetrics
+          import android.view.*
           import android.widget.TextView
-          import android.widget.Toast
-          import androidx.core.view.WindowCompat
-          import androidx.core.view.WindowInsetsCompat
-          import androidx.core.view.WindowInsetsControllerCompat
-          import com.google.mlkit.nl.languageid.LanguageIdentification
-          import com.google.mlkit.nl.translate.TranslateLanguage
-          import com.google.mlkit.nl.translate.Translation
-          import com.google.mlkit.nl.translate.Translator
-          import com.google.mlkit.nl.translate.TranslatorOptions
+          import com.google.mlkit.nl.translate.*
           import com.google.mlkit.vision.common.InputImage
           import com.google.mlkit.vision.text.TextRecognition
           import com.google.mlkit.vision.text.TextRecognizer
@@ -150,660 +316,485 @@ jobs:
           import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
           import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
           import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-          import org.json.JSONArray
-          import org.json.JSONObject
 
-          class Site(var name: String, var url: String)
-
-          class MainActivity : Activity() {
-              private val sites = ArrayList<Site>()
-              private var mode = 0
-              private lateinit var listScreen: LinearLayout
-              private lateinit var webScreen: LinearLayout
-              private lateinit var web: WebView
-              private lateinit var fsBox: FrameLayout
-              private lateinit var overlay: LinearLayout
-              private lateinit var modeBtn: Button
-              private lateinit var adapter: SiteAdapter
-              private val modeBtns = ArrayList<Button>()
-              private var customView: View? = null
-              private var customCb: WebChromeClient.CustomViewCallback? = null
+          class CaptureService : Service() {
               private val handler = Handler(Looper.getMainLooper())
-              private val hideOv = Runnable { overlay.visibility = View.GONE }
-              private val names = arrayOf("Vừa khung", "Fill", "Stretch", "Fill giữ đáy")
+              private var projection: MediaProjection? = null
+              private var display: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var overlay: TextView? = null
+              private var recognizer: TextRecognizer? = null
+              private var translator: Translator? = null
+              private var ready = false
+              private var busy = false
+              private var alive = true
+              private var paused = false
+              private var editing = false
+              private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
+              private val wm by lazy { getSystemService(WindowManager::class.java) }
+              private val views = mutableListOf<View>()
+              private var frame: View? = null
+              private var menu: View? = null
+              private var button: View? = null
+              private var lastText = ""
+              private var pending: Bitmap? = null
+              private var voice: Voice? = null
 
-              private val TNAMES = arrayOf("Tiếng Việt", "English", "中文", "日本語", "한국어", "ไทย", "Indonesia", "Français", "Deutsch", "Español", "Русский", "Português", "Italiano", "العربية", "हिन्दी", "Türkçe")
-              private val TCODES = arrayOf("vi", "en", "zh", "ja", "ko", "th", "id", "fr", "de", "es", "ru", "pt", "it", "ar", "hi", "tr")
-              private var trOn = false
-              private var trBusy = false
-              private var trLast = ""
-              private var trEmpty = 0
-              private var trTv: TextView? = null
-              private var trRec: TextRecognizer? = null
-              private var trRecScript = -1
-              private val trTranslators = HashMap<String, Translator>()
-              private lateinit var trBtn: Button
-              private val trRun = object : Runnable {
+              companion object { var running = false }
+
+              private val loop = object : Runnable {
                   override fun run() {
-                      if (!trOn || customView == null) return
-                      trCapture()
-                      handler.postDelayed(this, 1000)
+                      scan()
+                      handler.postDelayed(this, 250)
                   }
               }
 
-              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+              override fun onBind(intent: Intent?): IBinder? = null
 
-              private fun toast(t: String) {
-                  Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent == null || intent.action == "STOP") { stopSelf(); return START_NOT_STICKY }
+                  if (projection != null) return START_NOT_STICKY
+                  notifyForeground()
+
+                  val data = intent.getParcelableExtra<Intent>("data")
+                  if (data == null) { stopSelf(); return START_NOT_STICKY }
+                  val p = getSystemService(MediaProjectionManager::class.java)
+                      .getMediaProjection(intent.getIntExtra("code", 0), data)
+                  if (p == null) { stopSelf(); return START_NOT_STICKY }
+                  projection = p
+                  running = true
+                  p.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, handler)
+
+                  showOverlay()
+                  showButton()
+                  setupLanguage(prefs.getString("src", "en")!!)
+
+                  if (prefs.getInt("mode", 0) == 1) return START_NOT_STICKY // nghe tiếng, không cần chụp màn hình
+
+                  val m = metrics()
+                  val r = newReader(m)
+                  reader = r
+                  display = p.createVirtualDisplay("dichpd", m.widthPixels, m.heightPixels, m.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler)
+                  handler.post(loop)
+                  return START_NOT_STICKY
               }
 
-              private fun btn(t: String, f: () -> Unit): Button {
-                  val b = Button(this)
-                  b.text = t
-                  b.isAllCaps = false
-                  b.textSize = 13f
-                  b.setOnClickListener { f() }
-                  return b
+              private fun notifyForeground() {
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("cap", "Dịch phụ đề", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getService(this, 0,
+                      Intent(this, CaptureService::class.java).setAction("STOP"),
+                      PendingIntent.FLAG_IMMUTABLE)
+                  val n = Notification.Builder(this, "cap")
+                      .setContentTitle("Đang dịch phụ đề")
+                      .setContentText("Bấm Tắt để dừng")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .addAction(Notification.Action.Builder(null as Icon?, "Tắt", stop).build())
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(1, n)
+                  }
               }
 
-              private fun load() {
-                  sites.clear()
-                  val p = getSharedPreferences("pw", 0)
-                  try {
-                      val a = JSONArray(p.getString("sites", "[]"))
-                      for (i in 0 until a.length()) {
-                          val o = a.getJSONObject(i)
-                          sites.add(Site(o.getString("n"), o.getString("u")))
+              private fun metrics(): DisplayMetrics {
+                  val m = DisplayMetrics()
+                  getSystemService(DisplayManager::class.java)
+                      .getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(m)
+                  return m
+              }
+
+              private fun newReader(m: DisplayMetrics) =
+                  ImageReader.newInstance(m.widthPixels, m.heightPixels, PixelFormat.RGBA_8888, 2)
+
+              private fun params(w: Int, h: Int, touch: Boolean) = WindowManager.LayoutParams(w, h,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                      (if (touch) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
+                  PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.LEFT }
+
+              private fun add(v: View, lp: WindowManager.LayoutParams) { wm.addView(v, lp); views.add(v) }
+
+              private fun drag(v: View, tap: () -> Unit, move: (WindowManager.LayoutParams, Int, Int, Boolean) -> Unit) {
+                  var x = 0f; var y = 0f; var moved = false; var lower = false
+                  val start = WindowManager.LayoutParams()
+                  v.setOnTouchListener { _, e ->
+                      val lp = v.layoutParams as WindowManager.LayoutParams
+                      val dx = (e.rawX - x).toInt()
+                      val dy = (e.rawY - y).toInt()
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              x = e.rawX; y = e.rawY; moved = false; lower = e.y > v.height * 2 / 3
+                              start.copyFrom(lp)
+                          }
+                          MotionEvent.ACTION_MOVE -> if (moved || Math.abs(dx) + Math.abs(dy) > 20) {
+                              moved = true
+                              lp.x = start.x; lp.y = start.y; lp.height = start.height
+                              move(lp, dx, dy, lower)
+                              wm.updateViewLayout(v, lp)
+                          }
+                          MotionEvent.ACTION_UP -> if (!moved) tap()
                       }
-                  } catch (e: Exception) {
+                      true
                   }
-                  mode = p.getInt("mode", 0)
               }
 
-              private fun save() {
-                  val a = JSONArray()
-                  for (s in sites) {
-                      val o = JSONObject()
-                      o.put("n", s.name)
-                      o.put("u", s.url)
-                      a.put(o)
+              private fun showOverlay() {
+                  val view = TextView(this)
+                  view.text = "Đang chuẩn bị..."
+                  view.textSize = 18f
+                  view.gravity = Gravity.CENTER
+                  view.setPadding(24, 12, 24, 12)
+                  view.typeface = arrayOf(Typeface.DEFAULT, Typeface.SANS_SERIF, Typeface.SERIF,
+                      Typeface.DEFAULT_BOLD)[prefs.getInt("font", 0)]
+                  view.setTextColor(intArrayOf(Color.WHITE, Color.YELLOW, Color.rgb(150, 220, 255))[prefs.getInt("color", 1)])
+                  if (prefs.getInt("outline", 0) == 0) view.setShadowLayer(8f, 0f, 0f, Color.BLACK)
+                  if (prefs.getInt("bg", 1) == 0) view.setBackgroundColor(Color.BLACK)
+                  val lp = params(-1, -2, false)
+                  lp.y = (metrics().heightPixels * prefs.getFloat("subY", 0.5f)).toInt()
+                  lp.alpha = 0.8f
+                  add(view, lp)
+                  overlay = view
+                  drag(view, {}) { p, _, dy, _ ->
+                      p.y = (p.y + dy).coerceAtLeast(0)
+                      prefs.edit().putFloat("subY", p.y.toFloat() / metrics().heightPixels).apply()
                   }
-                  getSharedPreferences("pw", 0).edit().putString("sites", a.toString()).putInt("mode", mode).apply()
+
+                  val box = View(this)
+                  box.background = GradientDrawable().apply { setStroke(6, Color.YELLOW); setColor(0x22FFFF00) }
+                  val m = metrics()
+                  val bp = params(-1, (m.heightPixels * prefs.getFloat("h", 0.30f)).toInt(), true)
+                  bp.y = (m.heightPixels * prefs.getFloat("top", 0.65f)).toInt()
+                  box.visibility = View.GONE
+                  add(box, bp)
+                  frame = box
+                  drag(box, {}) { p, _, dy, lower ->
+                      if (lower) p.height = (p.height + dy).coerceAtLeast(80) else p.y = (p.y + dy).coerceAtLeast(0)
+                      val h = metrics().heightPixels.toFloat()
+                      prefs.edit().putFloat("top", p.y / h).putFloat("h", p.height / h).apply()
+                  }
               }
 
-              private fun norm(u: String): String {
-                  var x = u.trim()
-                  if (x.isEmpty()) return ""
-                  if (!x.startsWith("http://") && !x.startsWith("https://")) x = "https://" + x
-                  return if (x.substringAfter("://").contains(".")) x else ""
+              private fun showButton() {
+                  val size = (52 * resources.displayMetrics.density).toInt()
+                  val b = ImageView(this)
+                  b.setImageResource(R.drawable.ic)
+                  val lp = params(size, size, true)
+                  lp.y = 300
+                  add(b, lp)
+                  button = b
+                  drag(b, { if (editing) finishEdit() else toggleMenu() }) { p, dx, dy, _ -> p.x += dx; p.y += dy }
               }
 
-              override fun onCreate(s: Bundle?) {
-                  super.onCreate(s)
-                  if (Build.VERSION.SDK_INT >= 28) {
-                      val wl = window.attributes
-                      wl.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) {
-                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                      } else {
-                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+              private fun toggleMenu() {
+                  menu?.let { wm.removeView(it); views.remove(it); menu = null; return }
+                  val list = LinearLayout(this)
+                  list.orientation = LinearLayout.VERTICAL
+                  fun item(label: String, run: () -> Unit) = list.addView(Button(this).apply {
+                      text = label; isAllCaps = false
+                      setOnClickListener { toggleMenu(); run() }
+                  })
+                  item(if (paused) "Tiếp tục" else "Tạm dừng") {
+                      paused = !paused; lastText = ""
+                      overlay?.text = if (paused) "" else "Sẵn sàng"
+                  }
+                  item("Chỉnh khung đọc") { editing = true; frame?.visibility = View.VISIBLE }
+                  item("Dời phụ đề") {
+                      editing = true
+                      overlay?.text = "Kéo dòng này, chạm nút tròn khi xong"
+                      touchable(true)
+                  }
+                  item("Tắt") { stopSelf() }
+                  val lp = params(-2, -2, true)
+                  lp.gravity = Gravity.CENTER
+                  add(list, lp)
+                  menu = list
+              }
+
+              private fun touchable(on: Boolean) {
+                  val v = overlay ?: return
+                  val lp = v.layoutParams as WindowManager.LayoutParams
+                  val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  lp.flags = if (on) lp.flags and flag.inv() else lp.flags or flag
+                  lp.alpha = if (on) 1f else 0.8f
+                  wm.updateViewLayout(v, lp)
+              }
+
+              private fun finishEdit() {
+                  editing = false; lastText = ""
+                  frame?.visibility = View.GONE
+                  touchable(false)
+                  overlay?.text = "Sẵn sàng"
+                  keepClear()
+              }
+
+              private fun setupLanguage(lang: String) {
+                  recognizer = TextRecognition.getClient(when (lang) {
+                      "zh" -> ChineseTextRecognizerOptions.Builder().build()
+                      "ja" -> JapaneseTextRecognizerOptions.Builder().build()
+                      "ko" -> KoreanTextRecognizerOptions.Builder().build()
+                      else -> TextRecognizerOptions.DEFAULT_OPTIONS
+                  })
+                  val t = Translation.getClient(TranslatorOptions.Builder()
+                      .setSourceLanguage(lang)
+                      .setTargetLanguage(prefs.getString("dst", "vi")!!)
+                      .build())
+                  translator = t
+                  overlay?.text = "Đang tải gói ngôn ngữ (cần mạng ở lần đầu)..."
+                  t.downloadModelIfNeeded()
+                      .addOnSuccessListener {
+                          ready = true; overlay?.text = "Sẵn sàng"
+                          if (alive && prefs.getInt("mode", 0) == 1) startVoice(lang)
                       }
-                      window.attributes = wl
-                  }
-                  load()
-                  val mp = ViewGroup.LayoutParams.MATCH_PARENT
-                  val wc = ViewGroup.LayoutParams.WRAP_CONTENT
-                  val root = FrameLayout(this)
-                  root.setBackgroundColor(Color.BLACK)
-
-                  // ----- Màn hình danh sách trang web -----
-                  listScreen = LinearLayout(this)
-                  listScreen.orientation = LinearLayout.VERTICAL
-                  listScreen.setPadding(dp(14), dp(36), dp(14), dp(8))
-                  val head = LinearLayout(this)
-                  head.gravity = Gravity.CENTER_VERTICAL
-                  val title = TextView(this)
-                  title.text = "🎬 Phim Web"
-                  title.textSize = 22f
-                  title.setTextColor(Color.WHITE)
-                  head.addView(title, LinearLayout.LayoutParams(0, wc, 1f))
-                  head.addView(btn("＋ Thêm web") { siteDialog(null) })
-                  listScreen.addView(head)
-                  val hint = TextView(this)
-                  hint.text = "Chạm vào tên để mở. Dùng nút Sửa hoặc Xóa bên phải mỗi trang."
-                  hint.setTextColor(Color.GRAY)
-                  hint.textSize = 12f
-                  listScreen.addView(hint)
-                  val lv = ListView(this)
-                  adapter = SiteAdapter()
-                  lv.adapter = adapter
-                  listScreen.addView(lv, LinearLayout.LayoutParams(mp, 0, 1f))
-                  root.addView(listScreen, FrameLayout.LayoutParams(mp, mp))
-
-                  // ----- Màn hình trình duyệt -----
-                  webScreen = LinearLayout(this)
-                  webScreen.orientation = LinearLayout.VERTICAL
-                  webScreen.visibility = View.GONE
-                  val bar = LinearLayout(this)
-                  bar.setBackgroundColor(0xFF1B1F27.toInt())
-                  bar.setPadding(dp(4), dp(28), dp(4), dp(2))
-                  val bp = LinearLayout.LayoutParams(0, wc, 1f)
-                  bar.addView(btn("☰") { showList() }, bp)
-                  bar.addView(btn("◀") { if (web.canGoBack()) web.goBack() }, LinearLayout.LayoutParams(0, wc, 1f))
-                  bar.addView(btn("⟳") { web.reload() }, LinearLayout.LayoutParams(0, wc, 1f))
-                  bar.addView(btn("★ Lưu") { saveCurrent() }, LinearLayout.LayoutParams(0, wc, 1.4f))
-                  bar.addView(btn("🌐") { trDialog() }, LinearLayout.LayoutParams(0, wc, 1f))
-                  modeBtn = btn("") {
-                      mode = (mode + 1) % 4
-                      save()
-                      updateModeText()
-                      applyMode()
-                  }
-                  bar.addView(modeBtn, LinearLayout.LayoutParams(0, wc, 2.2f))
-                  webScreen.addView(bar)
-                  web = WebView(this)
-                  setupWeb()
-                  webScreen.addView(web, LinearLayout.LayoutParams(mp, 0, 1f))
-                  root.addView(webScreen, FrameLayout.LayoutParams(mp, mp))
-
-                  // ----- Toàn màn hình video -----
-                  fsBox = FrameLayout(this)
-                  fsBox.setBackgroundColor(Color.BLACK)
-                  fsBox.visibility = View.GONE
-                  overlay = LinearLayout(this)
-                  overlay.orientation = LinearLayout.VERTICAL
-                  overlay.setPadding(dp(6), 0, 0, 0)
-                  for (i in 0 until 4) {
-                      val b = btn(names[i]) {
-                          mode = i
-                          save()
-                          updateModeText()
-                          applyMode()
-                          showOv()
-                      }
-                      modeBtns.add(b)
-                      overlay.addView(b)
-                  }
-                  trBtn = btn("🌐 Dịch: Tắt") { toggleTr() }
-                  overlay.addView(trBtn)
-                  overlay.addView(btn("✕ Thoát") { hideFs() })
-                  root.addView(fsBox, FrameLayout.LayoutParams(mp, mp))
-                  setContentView(root)
-                  updateModeText()
+                      .addOnFailureListener { overlay?.text = "Lỗi tải gói: ${it.message}" }
               }
 
-              private fun updateModeText() {
-                  modeBtn.text = "Khung hình: " + names[mode]
-                  for (i in modeBtns.indices) modeBtns[i].alpha = if (i == mode) 1f else 0.55f
-              }
-
-              // ----- Danh sách -----
-              private inner class SiteAdapter : BaseAdapter() {
-                  override fun getCount(): Int = sites.size
-                  override fun getItem(i: Int): Any = sites[i]
-                  override fun getItemId(i: Int): Long = i.toLong()
-                  override fun getView(i: Int, cv: View?, p: ViewGroup?): View {
-                      val site = sites[i]
-                      val row = LinearLayout(this@MainActivity)
-                      row.gravity = Gravity.CENTER_VERTICAL
-                      row.setPadding(0, dp(6), 0, dp(6))
-                      val tv = TextView(this@MainActivity)
-                      tv.text = site.name + "\n" + site.url
-                      tv.setTextColor(Color.WHITE)
-                      tv.maxLines = 2
-                      tv.setOnClickListener { openSite(site.url) }
-                      row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                      row.addView(btn("Sửa") { siteDialog(site) })
-                      row.addView(btn("Xóa") { confirmDelete(site) })
-                      return row
-                  }
-              }
-
-              private fun siteDialog(edit: Site?) {
-                  val ll = LinearLayout(this)
-                  ll.orientation = LinearLayout.VERTICAL
-                  ll.setPadding(dp(16), dp(8), dp(16), 0)
-                  val n = EditText(this)
-                  n.hint = "Tên web"
-                  n.setText(edit?.name ?: "")
-                  val u = EditText(this)
-                  u.hint = "Link, VD: https://example.com"
-                  u.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                  u.setText(edit?.url ?: "")
-                  ll.addView(n)
-                  ll.addView(u)
-                  AlertDialog.Builder(this)
-                      .setTitle(if (edit == null) "Thêm trang web" else "Sửa trang web")
-                      .setView(ll)
-                      .setPositiveButton("Lưu") { _, _ ->
-                          val link = norm(u.text.toString())
-                          val name = n.text.toString().trim()
-                          if (link.isEmpty()) {
-                              toast("Link không hợp lệ")
-                          } else if (edit == null) {
-                              if (sites.any { it.url == link }) {
-                                  toast("Link đã có trong danh sách")
-                              } else {
-                                  val nm = if (name.isEmpty()) link.substringAfter("://").substringBefore("/") else name
-                                  sites.add(0, Site(nm, link))
-                                  save()
-                                  adapter.notifyDataSetChanged()
-                              }
-                          } else {
-                              edit.name = if (name.isEmpty()) link.substringAfter("://").substringBefore("/") else name
-                              edit.url = link
-                              save()
-                              adapter.notifyDataSetChanged()
+              private fun startVoice(lang: String) {
+                  val p = projection ?: return
+                  voice = Voice(this, p, lang, { if (alive) overlay?.text = it }) { text ->
+                      if (alive && !paused && !editing && text != lastText) {
+                          lastText = text
+                          translator?.translate(text)?.addOnSuccessListener {
+                              if (alive && !paused && !editing) show(text, it)
                           }
                       }
-                      .setNegativeButton("Hủy", null)
-                      .show()
+                  }
               }
 
-              private fun confirmDelete(site: Site) {
-                  AlertDialog.Builder(this)
-                      .setTitle("Xóa trang web?")
-                      .setMessage(site.name)
-                      .setPositiveButton("Xóa") { _, _ ->
-                          sites.remove(site)
-                          save()
-                          adapter.notifyDataSetChanged()
-                      }
-                      .setNegativeButton("Hủy", null)
-                      .show()
-              }
-
-              private fun saveCurrent() {
-                  val u = web.url
-                  if (u == null || !u.startsWith("http")) {
-                      toast("Chưa có trang để lưu")
+              private fun scan() {
+                  if (!ready || paused || editing || menu != null) {
+                      reader?.acquireLatestImage()?.close()
+                      pending = null
                       return
                   }
-                  if (sites.any { it.url == u }) {
-                      toast("Trang này đã được lưu")
-                      return
-                  }
-                  val t = web.title
-                  sites.add(0, Site(if (t.isNullOrBlank()) u else t.take(60), u))
-                  save()
-                  adapter.notifyDataSetChanged()
-                  toast("Đã lưu trang web")
+                  grab() // luôn lấy khung mới nhất, kể cả khi đang bận
+                  if (busy) return
+                  val crop = pending ?: return
+                  pending = null
+                  read(crop)
               }
 
-              private fun showList() {
-                  web.loadUrl("about:blank")
-                  webScreen.visibility = View.GONE
-                  listScreen.visibility = View.VISIBLE
-              }
-
-              private fun openSite(u: String) {
-                  listScreen.visibility = View.GONE
-                  webScreen.visibility = View.VISIBLE
-                  web.loadUrl(u)
-              }
-
-              // ----- WebView -----
-              private fun setupWeb() {
-                  val st = web.settings
-                  st.javaScriptEnabled = true
-                  st.domStorageEnabled = true
-                  st.mediaPlaybackRequiresUserGesture = false
-                  st.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                  st.useWideViewPort = true
-                  st.loadWithOverviewMode = true
-                  st.setSupportMultipleWindows(false)
-                  st.javaScriptCanOpenWindowsAutomatically = false
-                  CookieManager.getInstance().setAcceptCookie(true)
-                  CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-                  web.webViewClient = object : WebViewClient() {
-                      override fun shouldOverrideUrlLoading(v: WebView?, r: WebResourceRequest?): Boolean {
-                          val sc = r?.url?.scheme ?: return false
-                          return !(sc == "http" || sc == "https" || sc == "about")
-                      }
-                  }
-                  web.webChromeClient = object : WebChromeClient() {
-                      override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                          if (view == null) return
-                          showFs(view, callback)
-                      }
-
-                      override fun onHideCustomView() {
-                          hideFs()
-                      }
-                  }
-              }
-
-              // ----- Toàn màn hình: Fill / Stretch áp dụng cho khung video -----
-              private fun showFs(view: View, cb: WebChromeClient.CustomViewCallback?) {
-                  if (customView != null) {
-                      cb?.onCustomViewHidden()
-                      return
-                  }
-                  customView = view
-                  customCb = cb
-                  fsBox.removeAllViews()
-                  fsBox.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
-                  fsBox.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START))
-                  val tt = TextView(this)
-                  tt.setTextColor(Color.WHITE)
-                  tt.textSize = 20f
-                  tt.setBackgroundColor(0xCC000000.toInt())
-                  tt.setPadding(24, 10, 24, 10)
-                  tt.gravity = Gravity.CENTER
-                  tt.maxLines = 4
-                  tt.visibility = View.GONE
-                  trTv = tt
-                  trOn = false
-                  trBtn.text = "🌐 Dịch: Tắt"
-                  fsBox.addView(tt, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
-                  fsBox.visibility = View.VISIBLE
-                  immersive(true)
-                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                  updateModeText()
-                  fsBox.post { applyMode() }
-                  showOv()
-              }
-
-              private fun hideFs() {
-                  if (customView == null) return
-                  trStop()
-                  fsBox.removeAllViews()
-                  fsBox.visibility = View.GONE
-                  customView = null
-                  val cb = customCb
-                  customCb = null
-                  cb?.onCustomViewHidden()
-                  immersive(false)
-                  window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-              }
-
-              private fun applyMode() {
-                  val v = customView ?: return
-                  val w = fsBox.width.toFloat()
-                  val h = fsBox.height.toFloat()
-                  if (w <= 0f || h <= 0f) return
-                  val r = Math.max(1f, w / (h * 16f / 9f))
-                  val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER)
-                  var sx = 1f
-                  var sy = 1f
-                  var px = w / 2f
-                  var py = h / 2f
-                  when (mode) {
-                      1 -> {
-                          sx = r
-                          sy = r
-                      }
-                      2 -> {
-                          val vw = Math.min(w, h * 16f / 9f).toInt()
-                          lp.width = vw
-                          px = vw / 2f
-                          sx = r
-                      }
-                      3 -> {
-                          sx = r
-                          sy = r
-                          py = h
-                      }
-                  }
-                  v.layoutParams = lp
-                  v.pivotX = px
-                  v.pivotY = py
-                  v.scaleX = sx
-                  v.scaleY = sy
-                  trPlace()
-              }
-
-              private fun showOv() {
-                  overlay.visibility = View.VISIBLE
-                  handler.removeCallbacks(hideOv)
-                  handler.postDelayed(hideOv, 3500)
-              }
-
-              private fun immersive(on: Boolean) {
-                  WindowCompat.setDecorFitsSystemWindows(window, !on)
-                  val c = WindowCompat.getInsetsController(window, window.decorView)
-                  if (on) {
-                      c.hide(WindowInsetsCompat.Type.systemBars())
-                      c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                  } else {
-                      c.show(WindowInsetsCompat.Type.systemBars())
-                  }
-              }
-
-              // ----- Dịch phụ đề ngay trong app (đọc chữ trên video đang toàn màn hình) -----
-              private fun trDialog() {
-                  val sp = getSharedPreferences("pw", 0)
-                  val sc = ScrollView(this)
-                  val ll = LinearLayout(this)
-                  ll.orientation = LinearLayout.VERTICAL
-                  ll.setPadding(dp(16), dp(8), dp(16), 0)
-                  sc.addView(ll)
-                  val s1 = Spinner(this)
-                  s1.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, arrayOf("Chữ Latin (Anh, Pháp...)", "Chữ Trung", "Chữ Nhật", "Chữ Hàn"))
-                  s1.setSelection(sp.getInt("trs", 0))
-                  val s2 = Spinner(this)
-                  s2.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, TNAMES)
-                  s2.setSelection(sp.getInt("trt", 0))
-                  val k1 = SeekBar(this)
-                  k1.max = 55
-                  k1.progress = sp.getInt("trtop", 78) - 40
-                  val k2 = SeekBar(this)
-                  k2.max = 35
-                  k2.progress = sp.getInt("trh", 18) - 5
-                  val tips = TextView(this)
-                  tips.text = "Khi xem toàn màn hình, bấm nút 🌐 Dịch để bật. Bản dịch hiện ngay phía trên vùng quét, nên hãy chọn vùng quét vừa khít dòng phụ đề gốc."
-                  val l1 = TextView(this)
-                  l1.text = "Chữ phụ đề trên video là"
-                  val l2 = TextView(this)
-                  l2.text = "Dịch sang"
-                  val l3 = TextView(this)
-                  l3.text = "Vùng quét bắt đầu từ (40 đến 95 % chiều cao)"
-                  val l4 = TextView(this)
-                  l4.text = "Chiều cao vùng quét (5 đến 40 %)"
-                  ll.addView(l1)
-                  ll.addView(s1)
-                  ll.addView(l2)
-                  ll.addView(s2)
-                  ll.addView(l3)
-                  ll.addView(k1)
-                  ll.addView(l4)
-                  ll.addView(k2)
-                  ll.addView(tips)
-                  AlertDialog.Builder(this)
-                      .setTitle("🌐 Dịch phụ đề trong app")
-                      .setView(sc)
-                      .setPositiveButton("Lưu") { _, _ ->
-                          sp.edit()
-                              .putInt("trs", s1.selectedItemPosition)
-                              .putInt("trt", s2.selectedItemPosition)
-                              .putInt("trtop", k1.progress + 40)
-                              .putInt("trh", k2.progress + 5)
-                              .apply()
-                          toast("Đã lưu. Lần đầu cần mạng để tải gói dịch.")
-                      }
-                      .setNegativeButton("Hủy", null)
-                      .show()
-              }
-
-              private fun toggleTr() {
-                  trOn = !trOn
-                  trBtn.text = if (trOn) "🌐 Dịch: Bật" else "🌐 Dịch: Tắt"
-                  if (trOn) {
-                      trLast = ""
-                      trEmpty = 0
-                      trBusy = false
-                      trPlace()
-                      handler.post(trRun)
-                  } else {
-                      trShow("")
-                  }
-                  showOv()
-              }
-
-              private fun trStop() {
-                  trOn = false
-                  trBusy = false
-                  handler.removeCallbacks(trRun)
-                  trTv = null
-                  trBtn.text = "🌐 Dịch: Tắt"
-              }
-
-              private fun trPlace() {
-                  val t = trTv ?: return
-                  val h = fsBox.height
-                  if (h <= 0) return
-                  val y0 = (h * getSharedPreferences("pw", 0).getInt("trtop", 78) / 100f).toInt()
-                  val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
-                  lp.bottomMargin = h - y0
-                  t.layoutParams = lp
-              }
-
-              private fun trShow(s: String) {
-                  val t = trTv ?: return
-                  if (s.isEmpty()) {
-                      t.visibility = View.GONE
-                  } else {
-                      t.text = s
-                      t.visibility = View.VISIBLE
-                  }
-              }
-
-              private fun trCapture() {
-                  if (trBusy) return
-                  val sp = getSharedPreferences("pw", 0)
-                  val w = fsBox.width
-                  val h = fsBox.height
-                  if (w <= 0 || h <= 0) return
-                  val loc = IntArray(2)
-                  fsBox.getLocationInWindow(loc)
-                  val y0 = (h * sp.getInt("trtop", 78) / 100f).toInt().coerceIn(0, h - 8)
-                  val hs = (h * sp.getInt("trh", 18) / 100f).toInt().coerceIn(8, h - y0)
-                  val bmp = Bitmap.createBitmap(w, hs, Bitmap.Config.ARGB_8888)
-                  trBusy = true
+              private fun grab() {
+                  val image = reader?.acquireLatestImage() ?: return
                   try {
-                      PixelCopy.request(window, Rect(loc[0], loc[1] + y0, loc[0] + w, loc[1] + y0 + hs), bmp, { r ->
-                          if (r == PixelCopy.SUCCESS) trOcr(bmp) else trBusy = false
-                      }, handler)
-                  } catch (e: Exception) {
-                      trBusy = false
+                      val plane = image.planes[0]
+                      val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride,
+                          image.height, Bitmap.Config.ARGB_8888)
+                      full.copyPixelsFromBuffer(plane.buffer)
+                      // Che chữ của chính app để không đọc lại bản dịch
+                      val canvas = Canvas(full)
+                      val black = Paint().apply { color = Color.BLACK }
+                      for (v in listOfNotNull(overlay, button)) {
+                          if (v === overlay && overlay?.text.isNullOrEmpty()) continue
+                          val at = IntArray(2)
+                          v.getLocationOnScreen(at)
+                          canvas.drawRect(at[0].toFloat(), at[1].toFloat(),
+                              (at[0] + v.width).toFloat(), (at[1] + v.height).toFloat(), black)
+                      }
+                      val top = (image.height * prefs.getFloat("top", 0.65f)).toInt().coerceIn(0, image.height - 80)
+                      val height = (image.height * prefs.getFloat("h", 0.30f)).toInt().coerceIn(80, image.height - top)
+                      pending = Bitmap.createBitmap(full, 0, top, image.width, height)
+                  } finally {
+                      image.close()
                   }
               }
 
-              private fun trOcr(bmp: Bitmap) {
-                  val sc = getSharedPreferences("pw", 0).getInt("trs", 0)
-                  if (trRec == null || trRecScript != sc) {
-                      trRec?.close()
-                      trRec = when (sc) {
-                          1 -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-                          2 -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-                          3 -> TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
-                          else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private fun read(crop: Bitmap) {
+                  busy = true
+                  recognizer?.process(InputImage.fromBitmap(crop, 0))
+                      ?.addOnSuccessListener { result ->
+                          val text = result.text.replace("\n", " ").trim()
+                          if (alive && text.isNotEmpty() && text != lastText) {
+                              lastText = text
+                              translator?.translate(text)?.addOnSuccessListener {
+                                  if (alive && !paused && !editing) show(text, it)
+                              }
+                          }
                       }
-                      trRecScript = sc
-                  }
-                  trRec!!.process(InputImage.fromBitmap(bmp, 0))
-                      .addOnSuccessListener { r ->
-                          bmp.recycle()
-                          trProc(r.text.replace("\n", " ").trim(), sc)
-                      }
-                      .addOnFailureListener {
-                          bmp.recycle()
-                          trBusy = false
-                      }
+                      ?.addOnCompleteListener { busy = false }
               }
 
-              private fun trProc(t: String, sc: Int) {
-                  if (t.length < 2) {
-                      trEmpty++
-                      if (trEmpty >= 3) {
-                          trShow("")
-                          trLast = ""
+              // Không cho bản dịch đè lên khung đọc
+              private fun keepClear() {
+                  if (prefs.getInt("mode", 0) == 1) return
+                  val v = overlay ?: return
+                  v.post {
+                      if (!alive || editing) return@post
+                      val h = metrics().heightPixels
+                      val lp = v.layoutParams as WindowManager.LayoutParams
+                      val top = (h * prefs.getFloat("top", 0.65f)).toInt()
+                      val bottom = top + (h * prefs.getFloat("h", 0.30f)).toInt()
+                      if (v.height > 0 && lp.y < bottom && lp.y + v.height > top) {
+                          lp.y = (top - v.height - 8).coerceAtLeast(0)
+                          wm.updateViewLayout(v, lp)
                       }
-                      trBusy = false
-                      return
-                  }
-                  trEmpty = 0
-                  if (t == trLast) {
-                      trBusy = false
-                      return
-                  }
-                  trLast = t
-                  val fixed = when (sc) {
-                      1 -> "zh"
-                      2 -> "ja"
-                      3 -> "ko"
-                      else -> ""
-                  }
-                  val done = { o: String ->
-                      trShow(o)
-                      trBusy = false
-                  }
-                  if (fixed.isNotEmpty()) {
-                      trText(t, fixed, done)
-                  } else {
-                      LanguageIdentification.getClient().identifyLanguage(t)
-                          .addOnSuccessListener { c -> trText(t, if (c == "und") "en" else c, done) }
-                          .addOnFailureListener { trText(t, "en", done) }
                   }
               }
 
-              private fun trText(t: String, code: String, cb: (String) -> Unit) {
-                  val tg = TCODES[getSharedPreferences("pw", 0).getInt("trt", 0)]
-                  val src = TranslateLanguage.fromLanguageTag(code)
-                  if (src == null || src == tg) {
-                      cb("")
-                      return
-                  }
-                  val key = src + ">" + tg
-                  val tr = trTranslators.getOrPut(key) {
-                      Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tg).build())
-                  }
-                  tr.downloadModelIfNeeded()
-                      .addOnSuccessListener {
-                          tr.translate(t)
-                              .addOnSuccessListener { o -> cb(o) }
-                              .addOnFailureListener { cb("") }
-                      }
-                      .addOnFailureListener { cb("(Chưa tải được gói dịch, hãy bật mạng)") }
+              private fun show(original: String, translated: String) {
+                  keepClear()
+                  if (prefs.getInt("dual", 1) != 0) { overlay?.text = translated; return }
+                  val s = SpannableString(original + "\n" + translated)
+                  s.setSpan(RelativeSizeSpan(0.7f), 0, original.length, 0)
+                  overlay?.text = s
               }
 
-              override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-                  if (customView != null && ev?.action == MotionEvent.ACTION_DOWN) showOv()
-                  return super.dispatchTouchEvent(ev)
-              }
-
+              // Xoay ngang/dọc: đổi kích thước, không tạo VirtualDisplay mới
               override fun onConfigurationChanged(newConfig: Configuration) {
                   super.onConfigurationChanged(newConfig)
-                  fsBox.post { applyMode() }
-              }
-
-              @Deprecated("Deprecated in Java")
-              override fun onBackPressed() {
-                  if (customView != null) {
-                      hideFs()
-                  } else if (webScreen.visibility == View.VISIBLE) {
-                      if (web.canGoBack()) web.goBack() else showList()
-                  } else {
-                      super.onBackPressed()
+                  val d = display
+                  val m = metrics()
+                  if (d != null) {
+                      val old = reader
+                      val r = newReader(m)
+                      d.resize(m.widthPixels, m.heightPixels, m.densityDpi)
+                      d.surface = r.surface
+                      reader = r
+                      old?.close()
+                      pending = null
+                  }
+                  for ((v, key) in listOf(overlay to "subY", frame to "top")) {
+                      if (v == null) continue
+                      val lp = v.layoutParams as WindowManager.LayoutParams
+                      lp.y = (m.heightPixels * prefs.getFloat(key, if (key == "top") 0.65f else 0.5f)).toInt()
+                      if (key == "top") lp.height = (m.heightPixels * prefs.getFloat("h", 0.30f)).toInt()
+                      wm.updateViewLayout(v, lp)
                   }
               }
 
               override fun onDestroy() {
+                  alive = false
+                  handler.removeCallbacks(loop)
+                  voice?.stop()
+                  display?.release()
+                  reader?.close()
+                  projection?.stop()
+                  recognizer?.close()
+                  translator?.close()
+                  views.forEach { wm.removeView(it) }
+                  views.clear()
+                  running = false
                   super.onDestroy()
-                  trRec?.close()
-                  for (t in trTranslators.values) t.close()
-                  web.destroy()
+              }
+          }
+          EOF
+
+      - name: Create Voice
+        run: |
+          cat > src/main/java/com/dichpd/Voice.kt << 'EOF'
+          package com.dichpd
+
+          import android.content.Context
+          import android.media.*
+          import android.media.projection.MediaProjection
+          import android.os.Handler
+          import android.os.Looper
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import java.io.File
+          import java.net.URL
+          import java.util.zip.ZipInputStream
+
+          class Voice(private val context: Context, private val projection: MediaProjection, private val lang: String,
+                      private val status: (String) -> Unit, private val heard: (String) -> Unit) {
+              @Volatile private var running = true
+              private val main = Handler(Looper.getMainLooper())
+              private fun post(run: () -> Unit) { main.post { if (running) run() } }
+
+              init { Thread { work() }.start() }
+
+              fun stop() { running = false }
+
+              private fun modelDir(): File {
+                  val name = "vosk-model-small-" + when (lang) {
+                      "zh" -> "cn-0.22"
+                      "ja" -> "ja-0.22"
+                      "ko" -> "ko-0.22"
+                      else -> "en-us-0.15"
+                  }
+                  val done = File(context.filesDir, name)
+                  if (done.exists()) return done
+                  post { status("Đang tải gói nghe (khoảng 40-90 MB)...") }
+                  val tmp = File(context.filesDir, "tmp")
+                  tmp.deleteRecursively()
+                  ZipInputStream(URL("https://alphacephei.com/vosk/models/$name.zip").openStream().buffered()).use { zip ->
+                      while (running) {
+                          val e = zip.nextEntry ?: break
+                          val f = File(tmp, e.name)
+                          check(f.canonicalPath.startsWith(tmp.canonicalPath))
+                          if (e.isDirectory) f.mkdirs() else {
+                              f.parentFile?.mkdirs()
+                              f.outputStream().use { zip.copyTo(it) }
+                          }
+                      }
+                  }
+                  check(running && File(tmp, name).renameTo(done))
+                  return done
+              }
+
+              private fun work() {
+                  var record: AudioRecord? = null
+                  try {
+                      Model(modelDir().absolutePath).use { model ->
+                          Recognizer(model, 16000f).use { rec ->
+                              if (!running) return
+                              val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                                  .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                                  .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                                  .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                                  .build()
+                              val format = AudioFormat.Builder().setSampleRate(16000)
+                                  .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                  .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+                              val a = AudioRecord.Builder().setAudioFormat(format).setBufferSizeInBytes(32000)
+                                  .setAudioPlaybackCaptureConfig(config).build()
+                              record = a
+                              a.startRecording()
+                              post { status("Đang nghe...") }
+                              val buffer = ByteArray(3200)
+                              var last = 0L
+                              while (running) {
+                                  val n = a.read(buffer, 0, buffer.size)
+                                  if (n <= 0) continue
+                                  val full = rec.acceptWaveForm(buffer, n)
+                                  val now = System.currentTimeMillis()
+                                  if (!full && now - last < 1200) continue
+                                  var text = JSONObject(if (full) rec.result else rec.partialResult)
+                                      .optString(if (full) "text" else "partial")
+                                  if (lang == "zh" || lang == "ja") text = text.replace(" ", "")
+                                  if (text.isNotBlank()) {
+                                      last = now
+                                      // Câu quá dài thì chỉ lấy phần cuối
+                                      val out = text.takeLast(120)
+                                      post { heard(out) }
+                                  }
+                              }
+                          }
+                      }
+                  } catch (e: Exception) {
+                      post { status("Lỗi nghe giọng nói: ${e.message}") }
+                  } finally {
+                      record?.release()
+                  }
               }
           }
           EOF
 
       - name: Build APK
         run: gradle assembleDebug --no-daemon
+
       - uses: actions/upload-artifact@v4
         with:
-          name: phim-web-apk
+          name: dich-phu-de-apk
           path: build/outputs/apk/debug/*.apk
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
-          name: Phim Web v${{ github.run_number }}
+          name: Dich Phu De v${{ github.run_number }}
           files: build/outputs/apk/debug/*.apk
